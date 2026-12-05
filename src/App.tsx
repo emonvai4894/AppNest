@@ -27,7 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiDelete, apiGet, apiPost, apiPut, getStoredUser, setStoredUser } from './api';
-import { parseApkFile } from './apkParser';
+import { parseApkBytes } from './apkParser';
 import { AdminOverview, AppItem, CATEGORIES, PublishFormState, ReviewItem, UserSession } from './types';
 
 const CHUNK_SIZE = 384 * 1024;
@@ -42,13 +42,56 @@ interface LightboxState {
   index: number;
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+interface BufferedFile {
+  name: string;
+  type: string;
+  size: number;
+  bytes: Uint8Array;
+  previewUrl?: string;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x4000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
+}
+
+async function readFileBytesSafely(file: File): Promise<Uint8Array> {
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      const buf = await file.arrayBuffer();
+      return new Uint8Array(buf);
+    } catch {
+      // Fallback to FileReader for Android content:// URIs
+    }
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error(`${file.name} ফাইলটি পড়া যায়নি। অনুগ্রহ করে আবার সিলেক্ট করুন।`));
+      }
+    };
+    reader.onerror = () => {
+      reject(new Error(`${file.name} ফাইলটি পড়া যায়নি। অনুগ্রহ করে আবার সিলেক্ট করুন।`));
+    };
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function normalizeImageMime(file: File): string {
+  if (file.type === 'image/png' || file.type === 'image/jpeg' || file.type === 'image/webp') {
+    return file.type;
+  }
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/jpeg';
 }
 
 function formatBytes(size: number): string {
@@ -100,19 +143,21 @@ export default function App() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [parsingApk, setParsingApk] = useState(false);
   const [apkAutoSummary, setApkAutoSummary] = useState('');
-  const [apkFile, setApkFile] = useState<File | null>(null);
-  const [iconFile, setIconFile] = useState<File | null>(null);
-  const [screenshotFiles, setScreenshotFiles] = useState<File[]>([]);
+
+  // Buffered files in memory so Android Storage Access Framework permissions never expire
+  const [apkData, setApkData] = useState<BufferedFile | null>(null);
+  const [iconData, setIconData] = useState<BufferedFile | null>(null);
+  const [screenshotData, setScreenshotData] = useState<BufferedFile[]>([]);
+
   const [toast, setToast] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authName, setAuthName] = useState('');
   const [authEmail, setAuthEmail] = useState('');
-  const [pendingAction, setPendingAction] = useState<'admin' | null>(null);
+  const [pendingAction, setPendingAction] = useState<'admin' | 'publish' | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
-  // Real streaming download animation state
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadPercent, setDownloadPercent] = useState(0);
   const [downloadedBytes, setDownloadedBytes] = useState(0);
@@ -133,27 +178,11 @@ export default function App() {
   const [reviewComment, setReviewComment] = useState('');
   const [reviewRating, setReviewRating] = useState(5);
 
-  const iconPreviewUrl = useMemo(() => {
-    return iconFile ? URL.createObjectURL(iconFile) : '';
-  }, [iconFile]);
-
-  const screenshotPreviewUrls = useMemo(() => {
-    return screenshotFiles.map((file) => URL.createObjectURL(file));
-  }, [screenshotFiles]);
-
   useEffect(() => {
-    return () => {
-      if (iconPreviewUrl) URL.revokeObjectURL(iconPreviewUrl);
-    };
-  }, [iconPreviewUrl]);
-
-  useEffect(() => {
-    return () => {
-      for (const url of screenshotPreviewUrls) {
-        URL.revokeObjectURL(url);
-      }
-    };
-  }, [screenshotPreviewUrls]);
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(''), 5500);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -173,6 +202,15 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lightbox]);
+
+  function clearBufferedMedia() {
+    if (iconData?.previewUrl) URL.revokeObjectURL(iconData.previewUrl);
+    for (const s of screenshotData) {
+      if (s.previewUrl) URL.revokeObjectURL(s.previewUrl);
+    }
+    setIconData(null);
+    setScreenshotData([]);
+  }
 
   function resetDownloadState() {
     if (downloadAbortRef.current) {
@@ -344,6 +382,11 @@ export default function App() {
     if (pendingAction === 'admin') {
       setPendingAction(null);
       openAdminDashboard();
+    } else if (pendingAction === 'publish') {
+      setPendingAction(null);
+      setTimeout(() => {
+        publishNow();
+      }, 100);
     }
   }
 
@@ -360,6 +403,11 @@ export default function App() {
     if (pendingAction === 'admin') {
       setPendingAction(null);
       openAdminDashboard();
+    } else if (pendingAction === 'publish') {
+      setPendingAction(null);
+      setTimeout(() => {
+        publishNow();
+      }, 100);
     }
   }
 
@@ -371,27 +419,40 @@ export default function App() {
     setToast('তুমি Sign out করেছ।');
   }
 
-  async function handleApkChange(file: File | null) {
+  async function handleApkChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const input = e.currentTarget;
+    const file = input.files?.[0] || null;
     if (!file) {
-      setApkFile(null);
+      setApkData(null);
       setApkAutoSummary('');
       return;
     }
     if (!file.name.toLowerCase().endsWith('.apk')) {
       setToast('শুধু .apk ফাইল সিলেক্ট করা যাবে।');
+      input.value = '';
       return;
     }
     if (file.size > MAX_APK_BYTES) {
       setToast('APK ফাইল সর্বোচ্চ ৮০ MB হতে পারবে।');
+      input.value = '';
       return;
     }
 
-    setApkFile(file);
     setParsingApk(true);
     setApkAutoSummary('');
 
     try {
-      const parsed = await parseApkFile(file);
+      // Read bytes IMMEDIATELY while Android file permission is active
+      const bytes = await readFileBytesSafely(file);
+      const bufferedApk: BufferedFile = {
+        name: file.name,
+        type: 'application/vnd.android.package-archive',
+        size: bytes.byteLength,
+        bytes,
+      };
+      setApkData(bufferedApk);
+
+      const parsed = await parseApkBytes(bytes, file.name, bytes.byteLength);
       setForm((prev) => ({
         ...prev,
         name: parsed.appName || prev.name,
@@ -399,14 +460,21 @@ export default function App() {
         size: parsed.formattedSize,
         packageName: parsed.packageName,
         minSdk: parsed.minSdk,
-        developer: prev.developer || user?.name || '',
+        developer: prev.developer || getStoredUser()?.name || '',
         description:
           prev.description ||
           `${parsed.appName} (v${parsed.versionName})${parsed.packageName ? ` · Package: ${parsed.packageName}` : ''}`,
       }));
 
-      if (parsed.iconFile && !iconFile) {
-        setIconFile(parsed.iconFile);
+      if (parsed.iconBytes && !iconData) {
+        const iconBlob = new Blob([parsed.iconBytes.slice().buffer], { type: parsed.iconMime });
+        setIconData({
+          name: parsed.iconName,
+          type: parsed.iconMime,
+          size: parsed.iconBytes.byteLength,
+          bytes: parsed.iconBytes,
+          previewUrl: URL.createObjectURL(iconBlob),
+        });
       }
 
       const parts = [
@@ -414,28 +482,91 @@ export default function App() {
         `v${parsed.versionName}`,
         parsed.formattedSize,
         parsed.packageName,
-        parsed.iconFile ? 'Icon extracted' : '',
+        parsed.iconBytes ? 'Icon extracted' : '',
       ].filter(Boolean);
       setApkAutoSummary(parts.join(' · '));
       setToast('APK থেকে অ্যাপের সব তথ্য অটো অ্যাড হয়েছে!');
-    } catch {
-      setForm((prev) => ({
-        ...prev,
-        size: formatBytes(file.size),
-      }));
+    } catch (err) {
+      setApkData(null);
+      setToast(err instanceof Error ? err.message : 'APK ফাইলটি পড়া যায়নি। আবার সিলেক্ট করুন।');
     } finally {
       setParsingApk(false);
+      input.value = '';
     }
   }
 
-  async function uploadMediaFile(file: File, kind: 'icon' | 'screenshot', uploadId: string): Promise<string> {
+  async function handleIconChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const input = e.currentTarget;
+    const file = input.files?.[0] || null;
+    if (!file) return;
+    try {
+      const mime = normalizeImageMime(file);
+      const bytes = await readFileBytesSafely(file);
+      if (bytes.byteLength > MAX_IMAGE_BYTES) {
+        setToast(`${file.name}: ছবির সাইজ ৪ MB-এর বেশি।`);
+        return;
+      }
+      if (iconData?.previewUrl) URL.revokeObjectURL(iconData.previewUrl);
+      const previewUrl = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: mime }));
+      setIconData({
+        name: file.name,
+        type: mime,
+        size: bytes.byteLength,
+        bytes,
+        previewUrl,
+      });
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'লোগো ছবি পড়া যায়নি। আবার সিলেক্ট করুন।');
+    } finally {
+      input.value = '';
+    }
+  }
+
+  async function handleScreenshotsChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const input = e.currentTarget;
+    const files = Array.from(input.files || []);
+    if (!files.length) return;
+
+    const remainingSlots = MAX_SCREENSHOTS - screenshotData.length;
+    if (remainingSlots <= 0) {
+      setToast('সর্বোচ্চ ৮টি স্ক্রিনশট যোগ করা যাবে।');
+      input.value = '';
+      return;
+    }
+
+    const added: BufferedFile[] = [];
+    for (const file of files.slice(0, remainingSlots)) {
+      try {
+        const mime = normalizeImageMime(file);
+        const bytes = await readFileBytesSafely(file);
+        if (bytes.byteLength > MAX_IMAGE_BYTES) {
+          setToast(`${file.name}: ছবির সাইজ ৪ MB-এর বেশি।`);
+          continue;
+        }
+        const previewUrl = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: mime }));
+        added.push({
+          name: file.name,
+          type: mime,
+          size: bytes.byteLength,
+          bytes,
+          previewUrl,
+        });
+      } catch (err) {
+        setToast(err instanceof Error ? err.message : `${file.name} পড়া যায়নি।`);
+      }
+    }
+
+    if (added.length) {
+      setScreenshotData((prev) => [...prev, ...added].slice(0, MAX_SCREENSHOTS));
+    }
+    input.value = '';
+  }
+
+  async function uploadMediaBytes(file: BufferedFile, kind: 'icon' | 'screenshot', uploadId: string): Promise<string> {
     if (file.size > MAX_IMAGE_BYTES) {
       throw new Error(`${file.name}: ছবির সাইজ ৪ MB-এর বেশি।`);
     }
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      throw new Error(`${file.name}: PNG, JPG বা WEBP ছবি দিতে হবে।`);
-    }
-    const content = arrayBufferToBase64(await file.arrayBuffer());
+    const content = uint8ToBase64(file.bytes);
     const data = await apiPost<{ path: string }>('/api/apps/upload-image', {
       uploadId,
       kind,
@@ -445,13 +576,14 @@ export default function App() {
     return data.path;
   }
 
-  async function handlePublishSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!user) {
+  async function publishNow() {
+    const activeUser = getStoredUser();
+    if (!activeUser) {
+      setPendingAction('publish');
       setAuthModalOpen(true);
       return;
     }
-    if (!form.name.trim() || !form.description.trim() || !apkFile) {
+    if (!form.name.trim() || !form.description.trim() || !apkData) {
       setToast('অ্যাপের নাম, বিবরণ এবং APK ফাইল দিতে হবে।');
       return;
     }
@@ -460,7 +592,7 @@ export default function App() {
       typeof window.crypto !== 'undefined' && typeof window.crypto.randomUUID === 'function'
         ? window.crypto.randomUUID()
         : `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const totalChunks = Math.max(1, Math.ceil(apkFile.size / CHUNK_SIZE));
+    const totalChunks = Math.max(1, Math.ceil(apkData.bytes.byteLength / CHUNK_SIZE));
 
     try {
       setSubmitting(true);
@@ -469,17 +601,17 @@ export default function App() {
       let iconPath = '';
       const screenshotPaths: string[] = [];
 
-      if (iconFile) {
-        iconPath = await uploadMediaFile(iconFile, 'icon', uploadId);
+      if (iconData) {
+        iconPath = await uploadMediaBytes(iconData, 'icon', uploadId);
       }
 
-      for (const shot of screenshotFiles.slice(0, MAX_SCREENSHOTS)) {
-        screenshotPaths.push(await uploadMediaFile(shot, 'screenshot', uploadId));
+      for (const shot of screenshotData.slice(0, MAX_SCREENSHOTS)) {
+        screenshotPaths.push(await uploadMediaBytes(shot, 'screenshot', uploadId));
       }
 
       for (let i = 0; i < totalChunks; i++) {
-        const slice = apkFile.slice(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, apkFile.size));
-        const content = arrayBufferToBase64(await slice.arrayBuffer());
+        const slice = apkData.bytes.subarray(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, apkData.bytes.byteLength));
+        const content = uint8ToBase64(slice);
         await apiPost('/api/apps/upload-chunk', {
           uploadId,
           index: i,
@@ -492,8 +624,8 @@ export default function App() {
       const res = await apiPost<{ app: AppItem }>('/api/apps/finalize-upload', {
         uploadId,
         totalChunks,
-        fileName: apkFile.name,
-        fileSize: apkFile.size,
+        fileName: apkData.name,
+        fileSize: apkData.size,
         name: form.name,
         description: form.description,
         category: form.category,
@@ -501,7 +633,7 @@ export default function App() {
         size: form.size,
         iconPath,
         screenshotPaths,
-        developer: form.developer || user.name,
+        developer: form.developer || activeUser.name,
         packageName: form.packageName,
         minSdk: form.minSdk,
       });
@@ -523,10 +655,9 @@ export default function App() {
         packageName: '',
         minSdk: '',
       });
-      setApkFile(null);
+      setApkData(null);
       setApkAutoSummary('');
-      setIconFile(null);
-      setScreenshotFiles([]);
+      clearBufferedMedia();
       setToast('APK আপলোড হয়ে পাবলিশ হয়েছে! এখন রিয়েল শেয়ার লিংক কপি করে পাঠাতে পারো।');
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'APK আপলোড করা যায়নি। আবার চেষ্টা করো।');
@@ -534,6 +665,11 @@ export default function App() {
       setSubmitting(false);
       setTimeout(() => setUploadProgress(0), 1800);
     }
+  }
+
+  async function handlePublishSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    await publishNow();
   }
 
   async function handleDownloadApp(app: AppItem) {
@@ -1252,14 +1388,14 @@ export default function App() {
                   <input
                     type="file"
                     accept=".apk,application/vnd.android.package-archive,application/octet-stream,*/*"
-                    onChange={(e) => handleApkChange(e.target.files?.[0] || null)}
+                    onChange={handleApkChange}
                   />
                 </label>
                 <p className="signin-hint" style={{ textAlign: 'left', marginTop: 4 }}>
                   {parsingApk
                     ? 'APK থেকে তথ্য পড়া হচ্ছে...'
-                    : apkFile
-                    ? `${apkFile.name} · ${formatBytes(apkFile.size)} · Ready to upload`
+                    : apkData
+                    ? `${apkData.name} · ${formatBytes(apkData.size)} · Ready to upload`
                     : 'যেকোনো ফোনের ফাইল ম্যানেজার থেকে .apk ফাইল সিলেক্ট করুন · সর্বোচ্চ ৮০ MB'}
                 </p>
               </div>
@@ -1379,15 +1515,22 @@ export default function App() {
                 <input
                   type="file"
                   accept="image/png,image/jpeg,image/webp,image/*"
-                  onChange={(e) => setIconFile(e.target.files?.[0] || null)}
+                  onChange={handleIconChange}
                 />
               </label>
 
-              {iconFile && (
+              {iconData && iconData.previewUrl && (
                 <div className="media-file-preview">
-                  <img src={iconPreviewUrl} alt="App icon preview" />
-                  <span>{iconFile.name}</span>
-                  <button type="button" onClick={() => setIconFile(null)} aria-label="Remove icon">
+                  <img src={iconData.previewUrl} alt="App icon preview" />
+                  <span>{iconData.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (iconData.previewUrl) URL.revokeObjectURL(iconData.previewUrl);
+                      setIconData(null);
+                    }}
+                    aria-label="Remove icon"
+                  >
                     <X size={16} />
                   </button>
                 </div>
@@ -1399,26 +1542,25 @@ export default function App() {
                   type="file"
                   accept="image/png,image/jpeg,image/webp,image/*"
                   multiple
-                  onChange={(e) => {
-                    const files = Array.from(e.target.files || []);
-                    setScreenshotFiles((prev) => [...prev, ...files].slice(0, MAX_SCREENSHOTS));
-                    e.currentTarget.value = '';
-                  }}
+                  onChange={handleScreenshotsChange}
                 />
               </label>
               <p className="signin-hint">একসাথে সর্বোচ্চ ৮টি স্ক্রিনশট · প্রতিটি সর্বোচ্চ ৪ MB · PNG, JPG বা WEBP</p>
 
-              {!!screenshotFiles.length && (
+              {!!screenshotData.length && (
                 <div className="media-preview-grid">
-                  {screenshotFiles.map((file, idx) => (
-                    <div key={`${file.name}-${idx}`} className="media-preview-item">
-                      <img src={screenshotPreviewUrls[idx]} alt={`Screenshot ${idx + 1}`} />
+                  {screenshotData.map((shot, idx) => (
+                    <div key={`${shot.name}-${idx}`} className="media-preview-item">
+                      {shot.previewUrl && <img src={shot.previewUrl} alt={`Screenshot ${idx + 1}`} />}
                       <button
                         type="button"
-                        onClick={() => setScreenshotFiles((prev) => prev.filter((_, i) => i !== idx))}
+                        onClick={() => {
+                          if (shot.previewUrl) URL.revokeObjectURL(shot.previewUrl);
+                          setScreenshotData((prev) => prev.filter((_, i) => i !== idx));
+                        }}
                         aria-label="Remove screenshot"
                       >
-                        <X size={14} />
+                        <X size={13} />
                       </button>
                     </div>
                   ))}
@@ -1445,7 +1587,7 @@ export default function App() {
                 </span>
               </div>
 
-              <button className="primary-btn submit-btn" disabled={submitting || parsingApk || !apkFile}>
+              <button className="primary-btn submit-btn" disabled={submitting || parsingApk || !apkData}>
                 {submitting ? <LoaderCircle className="spin" size={18} /> : <CloudUpload size={18} />}{' '}
                 {submitting ? `Uploading ${uploadProgress}%...` : 'Upload APK & publish'}
               </button>

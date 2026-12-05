@@ -7,7 +7,9 @@ export interface ParsedApkInfo {
   versionCode: string;
   minSdk: string;
   formattedSize: string;
-  iconFile: File | null;
+  iconBytes: Uint8Array | null;
+  iconMime: string;
+  iconName: string;
 }
 
 const RES_STRING_POOL_TYPE = 0x0001;
@@ -21,7 +23,7 @@ const TYPE_STRING = 0x03;
 const TYPE_INT_DEC = 0x10;
 const TYPE_INT_HEX = 0x11;
 
-function formatApkSize(bytes: number): string {
+export function formatApkSize(bytes: number): string {
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
@@ -324,20 +326,22 @@ function pickBestIconPath(paths: string[]): string {
   return imagePaths.slice().sort((a, b) => score(b) - score(a))[0];
 }
 
-export async function parseApkFile(file: File): Promise<ParsedApkInfo> {
-  const fallbackName = cleanFileBaseName(file.name) || 'Android App';
+export async function parseApkBytes(bytes: Uint8Array, fileName: string, fileSize: number): Promise<ParsedApkInfo> {
+  const fallbackName = cleanFileBaseName(fileName) || 'Android App';
   const result: ParsedApkInfo = {
     appName: fallbackName,
     packageName: '',
     versionName: '1.0.0',
     versionCode: '',
     minSdk: '',
-    formattedSize: formatApkSize(file.size),
-    iconFile: null,
+    formattedSize: formatApkSize(fileSize),
+    iconBytes: null,
+    iconMime: 'image/png',
+    iconName: 'app-icon.png',
   };
 
   try {
-    const zip = await JSZip.loadAsync(file);
+    const zip = await JSZip.loadAsync(bytes);
     const manifestFile = zip.file('AndroidManifest.xml');
     let manifestFields: ManifestRawFields | null = null;
 
@@ -366,7 +370,6 @@ export async function parseApkFile(file: File): Promise<ParsedApkInfo> {
       }
     }
 
-    // Resolve icon path from resources.arsc or scan mipmap/drawable folders
     const candidateIconPaths: string[] = [];
     if (manifestFields?.iconStr) {
       candidateIconPaths.push(manifestFields.iconStr);
@@ -395,15 +398,17 @@ export async function parseApkFile(file: File): Promise<ParsedApkInfo> {
     if (chosenIconPath) {
       const iconEntry = zip.file(chosenIconPath);
       if (iconEntry) {
-        const blob = await iconEntry.async('blob');
+        const iconBytes = await iconEntry.async('uint8array');
         const ext = chosenIconPath.split('.').pop()?.toLowerCase() || 'png';
         const mime =
           ext === 'webp' ? 'image/webp' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/png';
-        result.iconFile = new File([blob], `app-icon.${ext}`, { type: mime });
+        result.iconBytes = iconBytes;
+        result.iconMime = mime;
+        result.iconName = `app-icon.${ext}`;
       }
     }
   } catch {
-    // Graceful fallback if APK is unusually packed or encrypted
+    // Graceful fallback
   }
 
   return result;

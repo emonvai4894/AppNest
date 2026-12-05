@@ -1349,20 +1349,24 @@ button {
 
 .toast {
   position: fixed;
-  z-index: 40;
-  top: 88px;
+  z-index: 60;
+  top: 84px;
   left: 50%;
   transform: translate(-50%);
   background: #17243a;
   color: #fff;
-  padding: 12px 15px 12px 18px;
-  border-radius: 11px;
-  box-shadow: 0 8px 30px #0d1d3540;
+  padding: 12px 14px 12px 16px;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(13, 29, 53, 0.32);
   display: flex;
   align-items: center;
-  gap: 15px;
+  justify-content: space-between;
+  gap: 12px;
   font-size: 12px;
-  max-width: calc(100% - 30px);
+  line-height: 1.45;
+  width: max-content;
+  max-width: min(440px, calc(100% - 28px));
+  overflow-wrap: anywhere;
 }
 
 .toast button {
@@ -1371,6 +1375,8 @@ button {
   color: #c5d1e3;
   display: grid;
   place-items: center;
+  flex-shrink: 0;
+  padding: 4px;
 }
 
 footer {
@@ -1422,6 +1428,7 @@ footer {
   height: 54px;
   object-fit: cover;
   border-radius: 12px;
+  background: #fff;
 }
 
 .media-file-preview span {
@@ -1436,10 +1443,19 @@ footer {
 .media-file-preview button,
 .media-preview-item button {
   border: 0;
-  border-radius: 9px;
-  padding: 7px;
+  border-radius: 99px;
+  padding: 6px;
+  background: rgba(18, 59, 53, 0.78);
+  color: #fff;
+  display: grid;
+  place-items: center;
+}
+
+.media-file-preview button {
   background: #dff5e9;
   color: #07875f;
+  border-radius: 9px;
+  padding: 7px;
 }
 
 .media-preview-grid {
@@ -1464,9 +1480,11 @@ footer {
 
 .media-preview-item button {
   position: absolute;
-  top: 5px;
-  right: 5px;
-  padding: 5px;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
 }
 
 .admin-page {

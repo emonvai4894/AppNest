@@ -37,19 +37,28 @@ function authHeaders(): Record<string, string> {
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
   const text = await res.text();
   let data: unknown = {};
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = {};
+  const looksLikeHtml = contentType.includes('text/html') || text.trimStart().startsWith('<');
+
+  if (!looksLikeHtml) {
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
   }
-  if (!res.ok) {
-    const message =
-      (data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+
+  if (!res.ok || looksLikeHtml) {
+    const serverMsg =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
-        : '') || `Request failed (${res.status})`;
-    throw new Error(message);
+        : '';
+    if (looksLikeHtml && res.status === 404) {
+      throw new Error('সার্ভার API পাওয়া যায়নি (404)। অনুগ্রহ করে Full-stack Node সার্ভার থেকে অ্যাপটি চালান।');
+    }
+    throw new Error(serverMsg || `Request failed (${res.status})`);
   }
   return data as T;
 }
